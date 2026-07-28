@@ -40,11 +40,18 @@ export interface BotPromptDefinition {
 /**
  * The deliberately small, portable part of a bot.
  */
+
+export interface BotSkillRef {
+  skillId: string;
+  version: string;
+}
+
 export interface BotDefinition {
   schema: typeof BOT_DEFINITION_SCHEMA;
   botId: string;
   model: BotModelDefinition;
   prompt?: BotPromptDefinition;
+  skills?: BotSkillRef[];
 }
 
 export interface LocalModelProfile {

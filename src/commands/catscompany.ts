@@ -281,6 +281,7 @@ async function applyCloudModelRuntimeSelection(
       auth: options.auth,
       cloudSelection: options.selection,
       acknowledgeCloudSelection: false,
+      prepareSkills: false,
     });
   } catch (error) {
     restorePreviousModelFiles();
