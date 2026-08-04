@@ -1,0 +1,23 @@
+{
+  "ok": false,
+  "contract_version": "cloud-html-page.qa.v1",
+  "source_dir": "",
+  "url": "",
+  "checks": [],
+  "views": {},
+  "warnings": [],
+  "errors": [
+    "a source directory or HTTP(S) --url is required"
+  ],
+  "browser": {
+    "dependency": "playwright",
+    "channel": "",
+    "resolved_from": ""
+  },
+  "screenshot": {
+    "path": "",
+    "written": false
+  },
+  "started_at": "2026-07-31T10:19:30.212Z",
+  "finished_at": "2026-07-31T10:19:30.212Z"
+}

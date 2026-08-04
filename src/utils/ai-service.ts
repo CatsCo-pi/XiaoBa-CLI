@@ -18,6 +18,7 @@ import {
 } from '../providers/request-preflight';
 import { Logger } from './logger';
 import { isPrimaryModelToolCallingCapable } from './model-capabilities';
+import { copyProviderErrorDetails, normalizeProviderError } from './provider-error';
 import { resolveModelContextWindow } from './model-context-window';
 import {
   attachModelErrorDiagnostics,
@@ -266,6 +267,7 @@ export class AIService {
     const wrapped = status
       ? new Error(`API错误 (${status}): ${errorMessage}`)
       : new Error(`请求失败: ${errorMessage}`);
+    copyProviderErrorDetails(wrapped, error);
     if (status) {
       (wrapped as Error & { status?: number }).status = status;
     }
@@ -292,6 +294,11 @@ export class AIService {
   private isRetryable(error: any): boolean {
     if (this.isAbortError(error)) {
       return false;
+    }
+
+    const normalized = normalizeProviderError(error);
+    if (normalized.retryable !== null) {
+      return normalized.retryable;
     }
 
     if (this.isKnownNonRetryableProviderError(error)) {
@@ -505,7 +512,7 @@ export class AIService {
           elapsedMs,
           maxElapsedMs: policy.maxElapsedMs,
           status,
-          message: this.extractErrorMessage(error),
+          message: normalizeProviderError(error).safeMessage,
         };
         await this.notifyRetry(callbacks, retryAttempt, policy.maxRetries, retryInfo);
 
