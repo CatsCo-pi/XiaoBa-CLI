@@ -52,7 +52,7 @@ describe('OpenAIProvider Responses API mode', () => {
     assert.deepEqual(first.include, ['reasoning.encrypted_content']);
   });
 
-  test('keeps dynamic system context out of cache identity and appends it to input', () => {
+  test('keeps dynamic system context out of cache identity and places it before the latest event', () => {
     const provider = createProvider();
     const first = (provider as any).buildResponsesRequestBody([
       { role: 'system', content: 'Stable policy.' },
@@ -69,12 +69,12 @@ describe('OpenAIProvider Responses API mode', () => {
     assert.equal(second.instructions, 'Stable policy.');
     assert.equal(first.prompt_cache_key, second.prompt_cache_key);
     assert.deepEqual(first.input, [
-      { role: 'user', content: 'first question' },
       { role: 'system', content: '[transient_plan_status]\nstep one' },
+      { role: 'user', content: 'first question' },
     ]);
     assert.deepEqual(second.input, [
-      { role: 'user', content: 'another question' },
       { role: 'system', content: '[transient_plan_status]\nstep two' },
+      { role: 'user', content: 'another question' },
     ]);
   });
 
@@ -100,8 +100,8 @@ describe('OpenAIProvider Responses API mode', () => {
       ], [lookupTool]);
 
       assert.equal(first.prompt_cache_key, second.prompt_cache_key);
-      assert.equal(first.input.at(-1).role, 'system');
-      assert.equal(first.input.at(-1).content, firstDynamic);
+      assert.equal(first.input[0].role, 'system');
+      assert.equal(first.input[0].content, firstDynamic);
     }
 
     const changedStable = (provider as any).buildResponsesRequestBody([
@@ -357,6 +357,7 @@ describe('OpenAIProvider Responses API mode', () => {
           content: first.content,
           tool_calls: first.toolCalls,
           providerContent: first.providerContent,
+          providerState: first.providerState,
         },
         { role: 'tool', tool_call_id: 'call_1', content: 'found cats' },
       ];
@@ -378,6 +379,38 @@ describe('OpenAIProvider Responses API mode', () => {
     } finally {
       (axios as any).post = originalPost;
     }
+  });
+
+  test('falls back to canonical function calls when Responses replay state came from another endpoint', () => {
+    const source = createProvider();
+    const target = new OpenAIProvider({
+      apiKey: 'test-key',
+      apiUrl: 'https://other.example.test/v1',
+      model: 'gpt-test',
+      provider: 'openai',
+      openaiApiMode: 'responses',
+    });
+    const body = (target as any).buildResponsesRequestBody([{
+      role: 'assistant',
+      content: null,
+      tool_calls: [{
+        id: 'call_1',
+        type: 'function',
+        function: { name: 'lookup', arguments: '{"query":"cats"}' },
+      }],
+      providerContent: [
+        { type: 'reasoning', id: 'rs_1', encrypted_content: 'opaque' },
+        { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'lookup', arguments: '{"query":"cats"}' },
+      ],
+      providerState: (source as any).providerStateReference('openai-responses'),
+    }]);
+
+    assert.deepEqual(body.input, [{
+      type: 'function_call',
+      call_id: 'call_1',
+      name: 'lookup',
+      arguments: '{"query":"cats"}',
+    }]);
   });
 
   test('streams visible text and resolves from the terminal Responses event', async () => {

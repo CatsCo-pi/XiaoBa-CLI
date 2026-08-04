@@ -40,11 +40,20 @@ export interface BotPromptDefinition {
 /**
  * The deliberately small, portable part of a bot.
  */
+
+export interface BotSkillRef {
+  source: 'skillhub';
+  skillId: string;
+  version: string;
+  contentHash: string;
+}
+
 export interface BotDefinition {
   schema: typeof BOT_DEFINITION_SCHEMA;
   botId: string;
   model: BotModelDefinition;
   prompt?: BotPromptDefinition;
+  skills?: BotSkillRef[];
 }
 
 export interface LocalModelProfile {
@@ -75,6 +84,8 @@ export interface LocalModelProfile {
 export interface BotCatalogModelRuntime {
   schema: typeof BOT_CATALOG_MODEL_RUNTIME_SCHEMA;
   botId: string;
+  /** Owner binding for relay credentials. Legacy records may omit it and must not be reused without login. */
+  ownerUid?: string;
   modelId: string;
   provider: 'anthropic' | 'openai';
   apiBase: string;
