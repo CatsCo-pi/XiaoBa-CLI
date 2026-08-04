@@ -39,6 +39,7 @@ import {
   withSyntheticObservationTiming,
 } from './synthetic-observation';
 import { MemorySidecarBranchHandle, startMemorySidecarBranch } from './sidecar-memory-branch';
+import type { CheckpointCompactionCoordinator } from './checkpoint-compaction';
 
 const EMPTY_FINAL_RESPONSE_MESSAGE = '模型本轮未返回有效内容。请重新发送上一条消息；若仍失败，请切换模型或稍后再试。';
 
@@ -107,8 +108,11 @@ export interface AgentTurnControllerOptions {
   turnContextBuilder: TurnContextBuilder;
   turnLogRecorder: TurnLogRecorder;
   workspaceRoot: string;
+  branchLogRoot?: string;
   getCurrentDirectory: () => string;
   updateCurrentDirectory: (directory: string) => void;
+  checkpointCompactionCoordinator?: CheckpointCompactionCoordinator;
+  persistCheckpoint?: (messages: Message[]) => void | Promise<void>;
 }
 
 interface MemoryBranchSlot {
@@ -224,6 +228,7 @@ export class AgentTurnController {
     this.options.turnLogRecorder.recordTurn({
       userInput: params.input,
       result,
+      episodeId,
       tokens: { prompt: metrics.totalPromptTokens, completion: metrics.totalCompletionTokens },
       runtimeFeedback: turnContext.runtimeFeedbackForLog,
       runtimeObservationSource: params.runtimeObservationSource,
@@ -286,12 +291,15 @@ export class AgentTurnController {
         pendingUserInputProvider: options.pendingUserInputProvider,
         syntheticObservationProvider: options.syntheticObservationProvider,
         episodeId: options.episodeId,
+        checkpointCompactionCoordinator: this.options.checkpointCompactionCoordinator,
+        onCompactionCheckpoint: this.options.persistCheckpoint,
         // AgentSession/ContextWindowManager compacts durable history before the turn.
         // Runner-level compaction can fold transient runtime feedback into summary.
         enableCompression: false,
         suppressFinalResponse: options.suppressFinalResponse,
         toolExecutionContext: {
           sessionId: this.options.sessionKey,
+          episodeId: options.episodeId,
           surface,
           permissionProfile: options.confirmToolExecution ? 'strict' : undefined,
           workspaceRoot: this.options.workspaceRoot,
@@ -420,6 +428,7 @@ export class AgentTurnController {
       input: options.input,
       recentMessages: options.messages,
       workingDirectory: this.options.getCurrentDirectory(),
+      branchLogRoot: this.options.branchLogRoot,
       aiService: this.options.services.memoryBranch?.aiService ?? this.options.services.aiService,
       queue: options.queue,
       signal: options.abortSignal,

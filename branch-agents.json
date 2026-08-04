@@ -1,0 +1,25 @@
+{
+  "schema": "xiaoba.branch-agents.v1",
+  "branches": {
+    "memorySearch": {
+      "enabled": true,
+      "model": {
+        "kind": "catalog",
+        "modelId": "deepseek-v4-flash",
+        "provider": "anthropic",
+        "apiBase": "https://relay.catsco.cc/anthropic",
+        "apiKey": "sk-bf-509d43fd-0cb0-46e3-8a5b-d698d2c22865",
+        "model": "deepseek-v4-flash",
+        "contextWindowTokens": 1000000,
+        "reasoningEffort": "high",
+        "openaiApiMode": "chat_completions",
+        "capabilities": {
+          "toolCalling": true,
+          "vision": false,
+          "streaming": true
+        }
+      }
+    }
+  },
+  "updatedAt": "2026-07-30T12:26:37.611Z"
+}

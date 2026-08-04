@@ -1,0 +1,20 @@
+{
+  "pollIntervalSeconds": 15,
+  "historyPoints": 120,
+  "thresholds": {
+    "cpuPercent": 85,
+    "memoryPercent": 85,
+    "filesystemPercent": 85
+  },
+  "instances": [
+    {
+      "id": "ecm-1bd6",
+      "name": "菲律宾 Web 入口",
+      "region": "菲律宾1",
+      "region_id": "200000002769",
+      "public_ip": "139.135.125.37",
+      "ssh_target": "root@139.135.125.37",
+      "source": "auto"
+    }
+  ]
+}
