@@ -10,7 +10,7 @@ import {
   BranchReviewAttemptMetadata,
   SharedReviewTurnBudget,
 } from '../core/branch-session';
-import { Message } from '../types';
+import { Message, type ChatConfig } from '../types';
 import { Tool, ToolDefinition, ToolExecutionContext, ToolExecutionResult } from '../types/tool';
 import { AIService } from './ai-service';
 import { PathResolver } from './path-resolver';
@@ -1007,7 +1007,10 @@ export class SkillEvolutionRuntime {
       ?? (input.lane === 'author' ? this.options.authorModel : this.options.verifierModel);
     try {
       return await runModelBackedReaderLane(input, {
-        aiService: this.createBranchAIService(laneModel),
+        // Reader extraction is a bounded schema task. Keep it on low reasoning
+        // so Responses models do not consume the output budget before emitting
+        // the required JSON; Author/Verifier branches retain their configured effort.
+        aiService: this.createBranchAIService(laneModel, { reasoningEffort: 'low' }),
         workingDirectory: this.options.workingDirectory,
         branchLogRoot: this.options.branchLogRoot,
         model: laneModel,
@@ -1813,6 +1816,7 @@ export class SkillEvolutionRuntime {
         error.message,
         uniqueStrings([...transcriptPaths, ...error.transcriptPaths]),
         error.reviewFailureReason,
+        error.sourceError ?? error,
       );
     }
     if (error instanceof BranchSessionAbortError) {
@@ -1831,10 +1835,17 @@ export class SkillEvolutionRuntime {
 
     const message = String((error as { message?: unknown })?.message ?? error ?? 'Unknown branch failure');
     const lower = message.toLowerCase();
-    let kind: OperationalReviewFailureKind = 'branch_failure';
-    if (/completion schema/i.test(message) || /invalid schema/i.test(lower) || /missing required/i.test(lower)) {
+    const carriedKind = (error as { kind?: unknown })?.kind;
+    let kind: OperationalReviewFailureKind = carriedKind === 'branch_timeout'
+      || carriedKind === 'branch_failure'
+      || carriedKind === 'invalid_completion_schema'
+      ? carriedKind
+      : 'branch_failure';
+    if (kind === 'branch_failure'
+      && (/completion schema/i.test(message) || /invalid[_\s-]?completion[_\s-]?schema/i.test(lower)
+        || /invalid schema/i.test(lower) || /missing required/i.test(lower))) {
       kind = 'invalid_completion_schema';
-    } else if (/timeout|timed.?out|deadline/i.test(lower)) {
+    } else if (kind === 'branch_failure' && /timeout|timed.?out|deadline/i.test(lower)) {
       kind = 'branch_timeout';
     }
 
@@ -1846,6 +1857,7 @@ export class SkillEvolutionRuntime {
       typeof reviewFailureReason === 'string'
         ? reviewFailureReason as ReviewOperationalFailureReason
         : undefined,
+      error,
     );
   }
 
@@ -2298,10 +2310,17 @@ export class SkillEvolutionRuntime {
     return this.options.verifierFactory?.(options) ?? new SkillVerifierBranchSession(options);
   }
 
-  private createBranchAIService(model?: string): AIService {
+  private createBranchAIService(model?: string, overrides: Partial<ChatConfig> = {}): AIService {
     const service = requireAIService(this.options.aiService);
-    if (!model?.trim() || typeof service.getConfig !== 'function') return service;
-    return new AIService({ ...service.getConfig(), model: model.trim() });
+    const normalizedModel = model?.trim();
+    const hasOverrides = Object.keys(overrides).length > 0;
+    if (!normalizedModel && !hasOverrides) return service;
+    if (typeof service.getConfig !== 'function') return service;
+    return new AIService({
+      ...service.getConfig(),
+      ...(normalizedModel ? { model: normalizedModel } : {}),
+      ...overrides,
+    });
   }
 
   private async applyReviewedTransition(
@@ -2837,6 +2856,8 @@ class OperationalReviewError extends Error {
     message: string,
     transcriptPaths: readonly string[] = [],
     public readonly reviewFailureReason?: ReviewOperationalFailureReason,
+    /** Preserve provider metadata for durable retry classification. */
+    public readonly sourceError?: unknown,
   ) {
     super(message);
     this.name = 'OperationalReviewError';
