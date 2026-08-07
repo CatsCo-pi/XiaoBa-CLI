@@ -11,13 +11,13 @@ import {
   withArtifactManagementLock
 } from "./artifact-management-lib.mjs";
 import { ensureDirectHttpsHost } from "./direct-https-runtime.mjs";
+import { PUBLICATION_BRANDING } from "./publication-branding-contract.mjs";
 import {
   hasExplicitPublishProfile,
   mergePublishProfile,
   resolveEnvironmentAgentApiKey,
   summarizePublishProfile
 } from "./publish-profile.mjs";
-
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const rawArgs = parseArgs(process.argv.slice(2));
 let args = rawArgs;
@@ -69,6 +69,12 @@ async function main() {
     index_url: "",
     profile: summarizePublishProfile(args),
     qa: { local: null, version: null, latest: null },
+    publication_branding: {
+      contract_version: PUBLICATION_BRANDING.contractVersion,
+      variant: "",
+      footer_exception_reason: "",
+      verified: { local: false, version: false, latest: false }
+    },
     management: { registered: false },
     errors: [],
     warnings: [],
@@ -89,6 +95,7 @@ async function main() {
         `local HTML QA failed${result.qa.local.error ? `: ${result.qa.local.error}` : ""}`
       );
     }
+    updatePublicationBrandingResult(result, "local", result.qa.local);
 
     if (useDirectRuntime) {
       const directHttps = await ensureDirectHttpsHost();
@@ -102,8 +109,24 @@ async function main() {
       result.version_url = cleanText(central.version_url);
       result.latest_url = cleanText(central.latest_url);
       result.index_url = cleanText(central.index_url);
-      result.qa.version = sanitizeRemoteQa(central.qa?.version);
-      result.qa.latest = sanitizeRemoteQa(central.qa?.latest);
+      result.qa.version = runQa({
+        input: result.version_url,
+        label: "version",
+        outDir: path.dirname(outPath)
+      });
+      if (!result.qa.version.ok) {
+        throw new Error(`central version URL QA failed${result.qa.version.error ? `: ${result.qa.version.error}` : ""}`);
+      }
+      updatePublicationBrandingResult(result, "version", result.qa.version);
+      result.qa.latest = runQa({
+        input: result.latest_url,
+        label: "latest",
+        outDir: path.dirname(outPath)
+      });
+      if (!result.qa.latest.ok) {
+        throw new Error(`central latest URL QA failed${result.qa.latest.error ? `: ${result.qa.latest.error}` : ""}`);
+      }
+      updatePublicationBrandingResult(result, "latest", result.qa.latest);
       result.management.registered = central.management?.registered === true;
       result.warnings.push(...(Array.isArray(central.warnings) ? central.warnings : []));
       if (!central.ok || !central.published) {
@@ -175,6 +198,7 @@ async function main() {
               `version URL QA failed${result.qa.version.error ? `: ${result.qa.version.error}` : ""}`
             );
           }
+          updatePublicationBrandingResult(result, "version", result.qa.version);
 
           latestPromotion = promoteLatest({
             versionPath,
@@ -342,6 +366,7 @@ function sanitizeRemoteQa(value) {
     ok: value.ok === true,
     report: "",
     url: cleanText(value.url),
+    publication_branding: sanitizePublicationBranding(value.publication_branding),
     checks: Number(value.checks || 0),
     failed_checks: Array.isArray(value.failed_checks)
       ? value.failed_checks.map(cleanText).filter(Boolean)
@@ -369,6 +394,7 @@ function promoteLatest({ versionPath, latestPath, latestQaUrl, result, outDir })
         `latest URL QA failed${result.qa.latest.error ? `: ${result.qa.latest.error}` : ""}`
       );
     }
+    updatePublicationBrandingResult(result, "latest", result.qa.latest);
     return {
       commit() {
         if (!hadPrevious) return;
@@ -397,7 +423,8 @@ function runQa({ input, label, outDir }) {
     path.join(scriptDir, "qa-html-page.mjs"),
     input,
     "--out", qaPath,
-    "--timeout-ms", String(args["qa-timeout-ms"] || 15_000)
+    "--timeout-ms", String(args["qa-timeout-ms"] || 15_000),
+    "--publication-branding-mode", "required"
   ];
   if (args["node-modules"]) commandArgs.push("--node-modules", String(args["node-modules"]));
   if (args["browser-channel"]) commandArgs.push("--browser-channel", String(args["browser-channel"]));
@@ -415,10 +442,44 @@ function runQa({ input, label, outDir }) {
     ok: completed.status === 0 && report?.ok === true,
     report: qaPath,
     url: report?.url || "",
+    publication_branding: sanitizePublicationBranding(report?.publication_branding),
     checks: Array.isArray(report?.checks) ? report.checks.length : 0,
     failed_checks: Array.isArray(report?.checks) ? report.checks.filter(check => !check.pass && check.level !== "warning").map(check => check.name) : [],
     error: completed.error?.message || cleanText(completed.stderr) || (report?.errors || []).join("; ")
   };
+}
+
+function sanitizePublicationBranding(value) {
+  if (!value || typeof value !== "object") return null;
+  return {
+    required: value.required === true,
+    mode: cleanText(value.mode),
+    contract_version: cleanText(value.contract_version),
+    variant: cleanText(value.variant),
+    footer_exception_reason: cleanText(value.footer_exception_reason),
+    consistent_across_views: value.consistent_across_views === true
+  };
+}
+
+function updatePublicationBrandingResult(result, stage, qa) {
+  const branding = sanitizePublicationBranding(qa?.publication_branding);
+  if (!branding || !branding.required || branding.contract_version !== PUBLICATION_BRANDING.contractVersion || !branding.variant || !branding.consistent_across_views) {
+    throw new Error(`${stage} publication branding contract was not verified`);
+  }
+  const current = result.publication_branding;
+  if (current.contract_version && current.contract_version !== branding.contract_version) {
+    throw new Error(`publication branding contract changed between QA stages: ${current.contract_version} != ${branding.contract_version}`);
+  }
+  if (current.variant && current.variant !== branding.variant) {
+    throw new Error(`publication branding variant changed between QA stages: ${current.variant} != ${branding.variant}`);
+  }
+  if (current.footer_exception_reason && current.footer_exception_reason !== branding.footer_exception_reason) {
+    throw new Error("publication branding footer exception changed between QA stages");
+  }
+  current.contract_version = branding.contract_version;
+  current.variant = branding.variant;
+  current.footer_exception_reason = branding.footer_exception_reason;
+  current.verified[stage] = true;
 }
 
 function assertSourceDirectory(dir) {

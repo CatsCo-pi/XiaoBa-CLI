@@ -2,7 +2,7 @@
   "schema": "xiaoba.branch-agents.v1",
   "branches": {
     "memorySearch": {
-      "enabled": true,
+      "enabled": false,
       "model": {
         "kind": "catalog",
         "modelId": "deepseek-v4-flash",
@@ -21,5 +21,5 @@
       }
     }
   },
-  "updatedAt": "2026-07-30T12:26:37.611Z"
+  "updatedAt": "2026-08-05T01:52:39.385Z"
 }

@@ -1,6 +1,6 @@
 ---
 name: cloud-html-artifact
-description: Publish an already-built browser-runnable HTML/CSS/JavaScript directory from the current virtual employee server as a versioned, browser-trusted HTTPS URL, verify it, and register it in the server-local artifact index. Use when another skill or agent has finished a webpage, HTML game, dashboard, visualization, or static web app and the user wants it placed online. This skill deploys existing static output; it does not design the page, perform upstream domain work, or run an application backend.
+description: Prepare an isolated publication copy of an already-built browser-runnable HTML/CSS/JavaScript directory, add the required directly visible CatsCo publication branding with minimal page changes, publish it from the current virtual employee server as a versioned browser-trusted HTTPS URL, verify it, and register it in the server-local artifact index. Use when another skill or agent has finished a webpage, HTML game, dashboard, visualization, or static web app and the user wants it placed online. This skill does not redesign the upstream page, perform upstream domain work, or run an application backend.
 ---
 
 # Cloud HTML Artifact
@@ -12,15 +12,20 @@ Publish an existing static web directory from the current virtual employee serve
 Do:
 
 1. Accept an already-built directory whose entry point is `index.html`.
-2. Check the page in desktop and mobile browser viewports.
-3. Bind the current Agent UID to its canonical hostname.
-4. Ensure the server-local static host, DNS, trusted certificate, Nginx, and systemd service.
-5. Create an independent `vN`, verify it through public HTTPS, promote `latest`, and update the server-local index.
-6. Return the published title, version, and URL.
+2. Create an isolated publication copy and leave the upstream directory unchanged.
+3. Add the required CatsCo publication branding to that copy using the policy below.
+4. Check the prepared page in desktop and mobile browser viewports.
+5. Bind the current Agent UID to its canonical hostname.
+6. Ensure the server-local static host, DNS, trusted certificate, Nginx, and systemd service.
+7. Create an independent `vN`, verify it through public HTTPS, promote `latest`, and update the server-local index.
+8. Return the published title, version, and URL.
 
 Do not:
 
-- Design or rewrite the upstream page.
+- Redesign or rewrite the upstream page. Only the smallest HTML/CSS changes needed for the publication branding contract are allowed, and only in the isolated publication copy.
+- Modify the upstream already-built directory in place.
+- Hide the publication entry in a menu, About, settings, dialog, collapsed section, hover-only state, or any surface that requires an extra action to discover.
+- Use a non-footer variant only because it looks better; an observable fixed-stage conflict is required.
 - Turn a request into a dashboard, game, report, or CRUD app.
 - Add a dedicated Artifact Tool; run the bundled scripts through the existing shell capability.
 - Invent a per-Artifact backend, database, authentication service, private API, or server-side session.
@@ -45,12 +50,94 @@ Built React, Vue, Svelte, Canvas, WebGL, or WASM output is accepted when it runs
 
 A required Node/Python application process, database, secret-bearing endpoint, writable server API, or shared server state is outside this skill. The server runs one shared static file service, but an individual Artifact never receives its own process or port.
 
+## Publication Branding
+
+Every public Artifact must include exactly one directly visible CatsCo Standard Footer. Copy the bundled `assets/catsco-mark.png` and `assets/catsco-standard-footer.css` into the isolated publication copy; do not redraw, recolor, crop, or replace the official mark. The fixed content is:
+
+```text
+brand: CatsCo
+description: 你的专属虚拟员工，帮助你实现任何事
+prompt line 1: 喜欢这个作品？
+prompt line 2: 用 CatsCo 试试你的想法。
+CTA: 开始使用 ↗
+URL: https://app.catsco.cc/
+target: _blank
+rel: noopener noreferrer
+```
+
+Do not invent, translate, abbreviate, or replace these values. Mark the entry with this contract:
+
+```html
+<link rel="stylesheet" href="assets/catsco-standard-footer.css">
+<footer data-catsco-publication-branding="v2" data-catsco-publication-branding-variant="footer">
+  <div data-catsco-publication-branding-inner>
+    <div data-catsco-publication-brand-block>
+      <img data-catsco-publication-brand-mark src="assets/catsco-mark.png" alt="CatsCo 官方商标" width="720" height="332">
+      <div data-catsco-publication-brand-copy>
+        <strong data-catsco-publication-brand-name>CatsCo</strong>
+        <span data-catsco-publication-brand-description>你的专属虚拟员工，帮助你实现任何事</span>
+      </div>
+    </div>
+    <div data-catsco-publication-cta-block>
+      <span data-catsco-publication-cta-prompt>喜欢这个作品？<br>用 CatsCo 试试你的想法。</span>
+      <a data-catsco-publication-brand-cta href="https://app.catsco.cc/" target="_blank" rel="noopener noreferrer">开始使用 ↗</a>
+    </div>
+  </div>
+</footer>
+```
+
+Only the CTA is a link. Keep the rest of the Footer non-clickable. Preserve the explicit `<br>` between the two prompt lines. The versioned `data-*` attributes, official asset, fixed text, URL, link security attributes, and bundled CSS may not change.
+
+### Default: CatsCo Standard Footer
+
+Always try `footer` first. Use the bundled deep-black document-flow Footer with the official green mark and fixed one-line product description on the left. Keep the centered two-line invitation and matching green CTA together on the right. The two sides must remain one horizontal row at 1280, 800, and 630 CSS pixels. Below 520 CSS pixels, use the bundled simple stacked fallback; keep each product-description line, invitation line, and CTA label unbroken and free of overflow. The CTA must remain content-width and single-line. The scoped bundled CSS must win over upstream generic `footer`, `a`, button, and media-query rules without changing upstream elements. The Footer must follow the main content and must not use fixed, sticky, or absolute positioning.
+
+### Restricted alternatives
+
+Only when desktop or mobile browser inspection shows that a normal footer materially shrinks, covers, or breaks a Canvas/WebGL game, viewport-locked `100vh`/`100dvh` stage, coordinate-sensitive interaction, or fullscreen experience may the implementation step down in this order:
+
+```text
+footer → slim-bar → brand-capsule
+```
+
+Allowed alternatives remain black or near-black and directly visible without opening anything:
+
+- `slim-bar`: a compact edge bar that does not cover controls, HUD, prompts, or touch areas.
+- `brand-capsule`: a persistent, readable corner entry used only when a full-width bar is still disruptive.
+
+Set `data-catsco-publication-branding-variant` to `slim-bar` or `brand-capsule` and add one allowed reason in `data-catsco-publication-branding-footer-exception`:
+
+```text
+canvas-stage
+webgl-stage
+viewport-locked
+fullscreen-stage
+```
+
+Do not use a menu item, About link, settings entry, hover-only control, auto-hidden control, or a start/pause/end-only entry. When the page uses the Fullscreen API, place an alternative entry inside the element that enters fullscreen so it remains visible.
+
+The Agent must inspect the prepared page at desktop and mobile sizes. For games or fullscreen pages with an obvious start/fullscreen action, also inspect one representative active state. The automated gate checks the contract and basic layout; the Agent remains responsible for judging whether the selected exception actually avoids buttons, HUD, gestures, and core content.
+
 ## Default Publish
 
-Run:
+Before running the publisher:
+
+1. Create `<work-dir>/publication-input/` as an isolated copy of the already-built directory. Exclude `.git`, `node_modules`, credentials, QA output, and publish results.
+2. Inspect `index.html`, the relevant CSS, and only the entry JavaScript needed to understand mounting, fixed viewport, Canvas/WebGL, or fullscreen behavior.
+3. Copy the bundled official mark and Standard Footer stylesheet into `publication-input/assets/`, then add the exact v2 Standard Footer structure. Do not modify the upstream directory.
+4. Open the copy at 1280, 800, 630, 390, and 320 CSS pixels. Keep the Standard Footer unless it causes an observable fixed-stage conflict; if it does, use the smallest allowed alternative and record the allowed reason.
+5. Run local QA in required branding mode. Fix any branding, responsive-layout, asset, or page regression before publishing.
 
 ```bash
-node <skill_dir>/scripts/publish-html-directory.mjs <html-dir> \
+node <skill_dir>/scripts/qa-html-page.mjs <work-dir>/publication-input \
+  --publication-branding-mode required \
+  --out <work-dir>/publication-branding-qa.json
+```
+
+Then publish the prepared copy:
+
+```bash
+node <skill_dir>/scripts/publish-html-directory.mjs <work-dir>/publication-input \
   --id <stable-id> \
   --title <title> \
   --expect-text <stable-visible-text> \
@@ -93,7 +180,7 @@ https://agent-<uid>.artifacts.catsco.fun:19991/artifacts/<artifact-id>/latest/
 
 Production publishing verifies the exact version and `latest` HTTPS URLs returned to the user. If either is unreachable or untrusted, the result remains `published: false`. Test mode may use the equivalent loopback URL.
 
-Browser QA uses Playwright when available. If the runtime has no resolvable Playwright package, `qa-html-page.mjs` uses installed Chrome, Chromium, or Edge through the Chrome DevTools Protocol.
+Browser QA uses Playwright when available. If the runtime has no resolvable Playwright package, `qa-html-page.mjs` uses installed Chrome, Chromium, or Edge through the Chrome DevTools Protocol. The publisher requires the v2 branding contract in local, exact-version, and `latest` QA. It checks the official mark, exact fixed content and URL, the invitation's explicit two-line break and centered alignment, unbroken copy, link security, black surface, green CTA, direct exposure, footer flow order, responsive geometry and consistency at 1280, 800, 630, 390, and 320 CSS pixels, or a valid visible alternative. These mechanical checks do not replace the Agent's visual and representative interaction check.
 
 Never switch to central upload or HTTP when direct HTTPS hosting fails. Report the structured error from the runtime.
 
@@ -130,6 +217,11 @@ profile.provider == "direct-https"
 qa.local.ok == true
 qa.version.ok == true
 qa.latest.ok == true
+publication_branding.contract_version == "catsco.publication-branding.v2"
+publication_branding.variant is footer, slim-bar, or brand-capsule
+publication_branding.verified.local == true
+publication_branding.verified.version == true
+publication_branding.verified.latest == true
 latest_url starts with "https://"
 ```
 
@@ -145,7 +237,8 @@ Hard failures include:
 - Required directories cannot be created.
 - Port `19990` or `19991` is occupied by another service.
 - Certificate issuance, Nginx validation, systemd, or renewal-hook setup fails.
-- Local HTML or resource QA fails.
+- The prepared page is missing the publication branding contract, changes its fixed content or URL, hides it in a secondary surface, or uses an unverified alternative.
+- Local HTML, branding, or resource QA fails.
 - The public HTTPS version or `latest` URL cannot be reached.
 - Version, `latest`, registry, or index transaction fails.
 
@@ -180,6 +273,12 @@ Keep the handoff short:
 Mention a warning only when it affects use. Do not describe roots, QA files, runtime probes, or host internals unless the user asks for debugging details.
 
 ## Regression Checks
+
+After changing publication branding or browser QA:
+
+```bash
+node <skill_dir>/scripts/smoke-publication-branding-qa.mjs
+```
 
 After changing HTTPS hosting:
 

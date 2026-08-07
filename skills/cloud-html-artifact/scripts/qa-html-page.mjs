@@ -6,6 +6,7 @@ import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
+import { publicationBrandingBrowserContract } from "./publication-branding-contract.mjs";
 
 const args = parseArgs(process.argv.slice(2));
 const input = String(args._[0] || "").trim();
@@ -16,6 +17,8 @@ const requestedUrl = String(args.url || (!sourceDir ? input : "")).trim();
 const outPath = path.resolve(args.out || path.join(sourceDir || process.cwd(), "html-page-qa.json"));
 const screenshotPath = args.screenshot ? path.resolve(args.screenshot) : "";
 const timeoutMs = Number(args["timeout-ms"] || 15_000);
+const publicationBrandingMode = normalizePublicationBrandingMode(args["publication-branding-mode"] || "observe");
+const publicationBrandingContract = publicationBrandingBrowserContract();
 
 main();
 
@@ -27,6 +30,14 @@ async function main() {
     url: "",
     checks: [],
     views: {},
+    publication_branding: {
+      required: publicationBrandingMode === "required",
+      mode: publicationBrandingMode,
+      contract_version: publicationBrandingContract.contract_version,
+      variant: "",
+      footer_exception_reason: "",
+      consistent_across_views: false
+    },
     warnings: [],
     errors: [],
     browser: { dependency: "playwright", channel: "", resolved_from: "" },
@@ -55,8 +66,17 @@ async function main() {
       }
     }
     if (!browser) browser = await launchChromeCdp(report);
-    report.views.desktop = await inspectView(browser, report.url, { width: 1280, height: 800 }, report, true);
-    report.views.mobile = await inspectView(browser, report.url, { width: 390, height: 844 }, report, false);
+    const viewports = [
+      { name: "desktop", width: 1280, height: 800 },
+      { name: "tablet", width: 800, height: 900 },
+      { name: "sidebar", width: 630, height: 844 },
+      { name: "mobile", width: 390, height: 844 },
+      { name: "narrow", width: 320, height: 700 }
+    ];
+    for (const [index, viewport] of viewports.entries()) {
+      report.views[viewport.name] = await inspectView(browser, report.url, viewport, report, index === 0);
+    }
+    finalizePublicationBranding(report);
     report.ok = report.errors.length === 0 && report.checks.every(check => check.pass || check.level === "warning");
   } catch (error) {
     report.errors.push(messageOf(error));
@@ -93,7 +113,7 @@ async function inspectView(browser, url, viewport, report, captureScreenshot) {
   try {
     const response = await page.goto(url, { waitUntil: "domcontentloaded", timeout: timeoutMs });
     await page.waitForTimeout(300);
-    const observed = await page.evaluate(() => {
+    const observed = await page.evaluate(contract => {
       const body = document.body;
       const text = String(body?.innerText || "").replace(/\s+/g, " ").trim();
       const visibleMedia = [...document.querySelectorAll("img,video,canvas,svg")].filter(element => {
@@ -101,16 +121,220 @@ async function inspectView(browser, url, viewport, report, captureScreenshot) {
         const rect = element.getBoundingClientRect();
         return style.display !== "none" && style.visibility !== "hidden" && rect.width > 1 && rect.height > 1;
       }).length;
+      const roots = [...document.querySelectorAll(contract.selectors.root)];
+      const root = roots[0] || null;
+      const inners = root ? [...root.querySelectorAll(contract.selectors.inner)] : [];
+      const brandBlocks = root ? [...root.querySelectorAll(contract.selectors.brandBlock)] : [];
+      const marks = root ? [...root.querySelectorAll(contract.selectors.mark)] : [];
+      const brandCopies = root ? [...root.querySelectorAll(contract.selectors.brandCopy)] : [];
+      const brandNames = root ? [...root.querySelectorAll(contract.selectors.brandName)] : [];
+      const brandDescriptions = root ? [...root.querySelectorAll(contract.selectors.brandDescription)] : [];
+      const ctaBlocks = root ? [...root.querySelectorAll(contract.selectors.ctaBlock)] : [];
+      const ctaPrompts = root ? [...root.querySelectorAll(contract.selectors.ctaPrompt)] : [];
+      const ctas = root ? [...root.querySelectorAll(contract.selectors.cta)] : [];
+      const inner = inners[0] || null;
+      const brandBlock = brandBlocks[0] || null;
+      const mark = marks[0] || null;
+      const brandCopy = brandCopies[0] || null;
+      const brandDescription = brandDescriptions[0] || null;
+      const ctaBlock = ctaBlocks[0] || null;
+      const ctaPrompt = ctaPrompts[0] || null;
+      const cta = ctas[0] || null;
+      const clean = value => String(value || "").replace(/\s+/g, " ").trim();
+      const promptLines = [];
+      if (ctaPrompt) {
+        let currentLine = "";
+        for (const node of ctaPrompt.childNodes) {
+          if (node.nodeType === Node.ELEMENT_NODE && node.tagName.toLowerCase() === "br") {
+            promptLines.push(clean(currentLine));
+            currentLine = "";
+          } else {
+            currentLine += node.textContent || "";
+          }
+        }
+        promptLines.push(clean(currentLine));
+      }
+      const hiddenByTree = element => {
+        for (let current = element; current; current = current.parentElement) {
+          const style = getComputedStyle(current);
+          if (current.hidden || current.inert || current.getAttribute("aria-hidden") === "true") return true;
+          if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) < 0.05) return true;
+        }
+        return false;
+      };
+      const parseColor = value => {
+        const match = String(value || "").match(/rgba?\((\d+(?:\.\d+)?)[, ]+(\d+(?:\.\d+)?)[, ]+(\d+(?:\.\d+)?)(?:[, /]+(\d+(?:\.\d+)?))?\)/i);
+        return match ? { r: Number(match[1]), g: Number(match[2]), b: Number(match[3]), a: match[4] === undefined ? 1 : Number(match[4]) } : null;
+      };
+      const initialRect = root?.getBoundingClientRect() || null;
+      const rootStyle = root ? getComputedStyle(root) : null;
+      const rootColor = parseColor(rootStyle?.backgroundColor);
+      const compositedRootColor = rootColor
+        ? {
+            r: Math.round(rootColor.r * rootColor.a + 255 * (1 - rootColor.a)),
+            g: Math.round(rootColor.g * rootColor.a + 255 * (1 - rootColor.a)),
+            b: Math.round(rootColor.b * rootColor.a + 255 * (1 - rootColor.a))
+          }
+        : null;
+      const variant = clean(root?.getAttribute("data-catsco-publication-branding-variant"));
+      const exceptionReason = clean(root?.getAttribute("data-catsco-publication-branding-footer-exception"));
+      const forbiddenAncestor = root?.closest([
+        "nav", "menu", "dialog", "details:not([open])", "[role=menu]", "[role=dialog]",
+        "[popover]", "[class*=about i]", "[id*=about i]", "[class*=setting i]", "[id*=setting i]"
+      ].join(",")) || null;
+      const visibleCanvases = [...document.querySelectorAll("canvas")].filter(element => {
+        const rect = element.getBoundingClientRect();
+        const style = getComputedStyle(element);
+        return style.display !== "none" && style.visibility !== "hidden"
+          && rect.width * rect.height >= window.innerWidth * window.innerHeight * 0.25;
+      });
+      const visibleCanvas = visibleCanvases[0] || null;
+      const visibleWebglStage = visibleCanvases.some(element => {
+        try {
+          return Boolean(element.getContext("webgl2") || element.getContext("webgl") || element.getContext("experimental-webgl"));
+        } catch {
+          return false;
+        }
+      });
+      const fullscreenTarget = document.fullscreenElement
+        || document.querySelector("[data-catsco-fullscreen-target], [data-fullscreen-target]");
+      const documentStyle = getComputedStyle(document.documentElement);
+      const bodyStyle = body ? getComputedStyle(body) : null;
+      const viewportLocked = [documentStyle.overflow, documentStyle.overflowY, bodyStyle?.overflow, bodyStyle?.overflowY]
+        .some(value => value === "hidden" || value === "clip");
+      const initiallyInViewport = Boolean(initialRect
+        && initialRect.width > 1 && initialRect.height > 1
+        && initialRect.right > 0 && initialRect.bottom > 0
+        && initialRect.left < window.innerWidth && initialRect.top < window.innerHeight);
+      if (cta) cta.scrollIntoView({ block: "center", inline: "center" });
+      const ctaRect = cta?.getBoundingClientRect() || null;
+      const hit = ctaRect
+        ? document.elementFromPoint(
+            Math.min(window.innerWidth - 1, Math.max(0, ctaRect.left + ctaRect.width / 2)),
+            Math.min(window.innerHeight - 1, Math.max(0, ctaRect.top + ctaRect.height / 2))
+          )
+        : null;
+      const ctaStyle = cta ? getComputedStyle(cta) : null;
+      const rootRect = root?.getBoundingClientRect() || null;
+      const innerRect = inner?.getBoundingClientRect() || null;
+      const brandBlockRect = brandBlock?.getBoundingClientRect() || null;
+      const brandDescriptionRect = brandDescription?.getBoundingClientRect() || null;
+      const brandDescriptionStyle = brandDescription ? getComputedStyle(brandDescription) : null;
+      const ctaBlockRect = ctaBlock?.getBoundingClientRect() || null;
+      const ctaBlockStyle = ctaBlock ? getComputedStyle(ctaBlock) : null;
+      const ctaPromptRect = ctaPrompt?.getBoundingClientRect() || null;
+      const ctaPromptStyle = ctaPrompt ? getComputedStyle(ctaPrompt) : null;
+      const ctaLayoutRect = cta?.getBoundingClientRect() || null;
+      const relTokens = clean(cta?.getAttribute("rel")).toLowerCase().split(/\s+/).filter(Boolean);
+      const markStyle = mark ? getComputedStyle(mark) : null;
+      const markRect = mark?.getBoundingClientRect() || null;
+      const markLoaded = Boolean(mark && (mark.complete === undefined || mark.complete) && (mark.naturalWidth === undefined || mark.naturalWidth > 0));
+      const branding = {
+        root_count: roots.length,
+        marker_version: clean(root?.getAttribute("data-catsco-publication-branding")),
+        variant,
+        footer_exception_reason: exceptionReason,
+        root_tag: clean(root?.tagName).toLowerCase(),
+        inner_count: inners.length,
+        brand_block_count: brandBlocks.length,
+        mark_count: marks.length,
+        mark_src: clean(mark?.getAttribute("src")),
+        mark_alt: clean(mark?.getAttribute("alt")),
+        mark_loaded: markLoaded,
+        mark_natural_width: Number(mark?.naturalWidth || 0),
+        mark_natural_height: Number(mark?.naturalHeight || 0),
+        mark_width: Number(markRect?.width || 0),
+        mark_height: Number(markRect?.height || 0),
+        mark_display: clean(markStyle?.display),
+        brand_copy_count: brandCopies.length,
+        brand_name_count: brandNames.length,
+        brand_name: clean(brandNames[0]?.textContent),
+        brand_description_count: brandDescriptions.length,
+        brand_description_text: clean(brandDescription?.textContent),
+        cta_block_count: ctaBlocks.length,
+        cta_prompt_count: ctaPrompts.length,
+        cta_prompt_text: clean(ctaPrompt?.textContent),
+        cta_prompt_lines: promptLines,
+        cta_prompt_break_count: ctaPrompt ? ctaPrompt.querySelectorAll("br").length : 0,
+        cta_prompt_in_block: Boolean(ctaPrompt && ctaBlock?.contains(ctaPrompt)),
+        cta_in_block: Boolean(cta && ctaBlock?.contains(cta)),
+        cta_count: ctas.length,
+        cta_text: clean(cta?.textContent),
+        cta_url: clean(cta?.href),
+        cta_target: clean(cta?.getAttribute("target")),
+        cta_rel_tokens: relTokens,
+        hidden_by_tree: root ? hiddenByTree(root) : true,
+        brand_name_hidden: brandNames[0] ? hiddenByTree(brandNames[0]) : true,
+        brand_description_hidden: brandDescription ? hiddenByTree(brandDescription) : true,
+        cta_prompt_hidden: ctaPrompt ? hiddenByTree(ctaPrompt) : true,
+        cta_hidden: cta ? hiddenByTree(cta) : true,
+        forbidden_ancestor: forbiddenAncestor ? clean(forbiddenAncestor.tagName).toLowerCase() : "",
+        background_color: clean(rootStyle?.backgroundColor),
+        cta_background_color: clean(ctaStyle?.backgroundColor),
+        near_black_background: Boolean(compositedRootColor && Math.max(compositedRootColor.r, compositedRootColor.g, compositedRootColor.b) <= 48),
+        root_position: clean(rootStyle?.position),
+        root_display: clean(rootStyle?.display),
+        inner_display: clean(inner ? getComputedStyle(inner).display : ""),
+        inner_grid_template: clean(inner ? getComputedStyle(inner).gridTemplateColumns : ""),
+        brand_block_display: clean(brandBlock ? getComputedStyle(brandBlock).display : ""),
+        cta_block_display: clean(ctaBlockStyle?.display),
+        cta_prompt_text_align: clean(ctaPromptStyle?.textAlign),
+        cta_prompt_white_space: clean(ctaPromptStyle?.whiteSpace),
+        brand_description_white_space: clean(brandDescriptionStyle?.whiteSpace),
+        footer_after_main_content: Boolean(root && [...body.children].every(element => element === root || Boolean(root.compareDocumentPosition(element) & Node.DOCUMENT_POSITION_PRECEDING))),
+        viewport_width: window.innerWidth,
+        root_width: Number(initialRect?.width || 0),
+        inner_width: Number(innerRect?.width || 0),
+        inner_left: Number(innerRect?.left || 0),
+        inner_right: Number(innerRect?.right || 0),
+        brand_block_left: Number(brandBlockRect?.left || 0),
+        brand_block_right: Number(brandBlockRect?.right || 0),
+        cta_left: Number(ctaLayoutRect?.left || 0),
+        cta_right: Number(ctaLayoutRect?.right || 0),
+        brand_block_top: Number(brandBlockRect?.top || 0),
+        brand_block_bottom: Number(brandBlockRect?.bottom || 0),
+        cta_block_left: Number(ctaBlockRect?.left || 0),
+        cta_block_right: Number(ctaBlockRect?.right || 0),
+        cta_block_top: Number(ctaBlockRect?.top || 0),
+        cta_block_bottom: Number(ctaBlockRect?.bottom || 0),
+        cta_block_width: Number(ctaBlockRect?.width || 0),
+        brand_description_width: Number(brandDescriptionRect?.width || 0),
+        brand_description_scroll_width: Number(brandDescription?.scrollWidth || 0),
+        brand_description_client_width: Number(brandDescription?.clientWidth || 0),
+        brand_description_text_overflow: Boolean(brandDescription && brandDescription.scrollWidth > brandDescription.clientWidth + 2),
+        cta_prompt_width: Number(ctaPromptRect?.width || 0),
+        cta_prompt_scroll_width: Number(ctaPrompt?.scrollWidth || 0),
+        cta_prompt_client_width: Number(ctaPrompt?.clientWidth || 0),
+        cta_prompt_text_overflow: Boolean(ctaPrompt && ctaPrompt.scrollWidth > ctaPrompt.clientWidth + 2),
+        cta_top: Number(ctaLayoutRect?.top || 0),
+        cta_bottom: Number(ctaLayoutRect?.bottom || 0),
+        cta_scroll_width: Number(cta?.scrollWidth || 0),
+        cta_client_width: Number(cta?.clientWidth || 0),
+        cta_text_overflow: Boolean(cta && cta.scrollWidth > cta.clientWidth + 2),
+        root_height: Number(initialRect?.height || 0),
+        initially_in_viewport: initiallyInViewport,
+        cta_width: Number(ctaRect?.width || 0),
+        cta_height: Number(ctaRect?.height || 0),
+        cta_pointer_events: clean(ctaStyle?.pointerEvents),
+        cta_hit_test: Boolean(cta && hit && (hit === cta || cta.contains(hit) || hit.contains(cta))),
+        cta_focusable: Boolean(cta && !cta.hasAttribute("disabled") && cta.tabIndex >= 0),
+        visible_canvas_stage: Boolean(visibleCanvas),
+        visible_webgl_stage: visibleWebglStage,
+        viewport_locked: viewportLocked,
+        fullscreen_target_present: Boolean(fullscreenTarget),
+        branding_inside_fullscreen_target: Boolean(root && fullscreenTarget && fullscreenTarget.contains(root))
+      };
       return {
         title: document.title,
         text_length: text.length,
         body_children: body?.children.length || 0,
         visible_media: visibleMedia,
         viewport_width: window.innerWidth,
-        scroll_width: Math.max(document.documentElement.scrollWidth, body?.scrollWidth || 0)
+        scroll_width: Math.max(document.documentElement.scrollWidth, body?.scrollWidth || 0),
+        publication_branding: branding
       };
-    });
-    const label = viewport.width < 500 ? "mobile" : "desktop";
+    }, publicationBrandingContract);
+    const label = viewport.name || (viewport.width < 500 ? "mobile" : "desktop");
     record(report, `${label}_http_ok`, Boolean(response?.ok()), `${response?.status() || 0}`);
     record(report, `${label}_body_present`, observed.body_children > 0, `${observed.body_children} children`);
     record(report, `${label}_content_visible`, observed.text_length > 0 || observed.visible_media > 0, JSON.stringify({ text_length: observed.text_length, visible_media: observed.visible_media }));
@@ -118,6 +342,7 @@ async function inspectView(browser, url, viewport, report, captureScreenshot) {
     record(report, `${label}_no_page_errors`, pageErrors.length === 0, pageErrors.join("; "));
     record(report, `${label}_no_console_errors`, consoleErrors.length === 0, consoleErrors.join("; "));
     record(report, `${label}_resources_loaded`, failedRequests.length === 0, failedRequests.join("; "));
+    recordPublicationBrandingChecks(report, label, observed.publication_branding);
     if (args["expect-selector"]) {
       const count = await page.locator(String(args["expect-selector"])).count();
       record(report, `${label}_expected_selector_present`, count > 0, `${args["expect-selector"]}: ${count}`);
@@ -135,6 +360,109 @@ async function inspectView(browser, url, viewport, report, captureScreenshot) {
   } finally {
     await page.close();
   }
+}
+
+function recordPublicationBrandingChecks(report, label, branding) {
+  const level = publicationBrandingMode === "required" ? "error" : "warning";
+  const contract = publicationBrandingContract;
+  const variant = String(branding?.variant || "");
+  const exceptionReason = String(branding?.footer_exception_reason || "");
+  const isAlternative = variant === "slim-bar" || variant === "brand-capsule";
+  const hasAlternativeEvidence = exceptionReason === "canvas-stage"
+    ? branding?.visible_canvas_stage === true
+    : exceptionReason === "webgl-stage"
+      ? branding?.visible_webgl_stage === true
+      : exceptionReason === "viewport-locked"
+        ? branding?.viewport_locked === true
+        : exceptionReason === "fullscreen-stage"
+          ? branding?.fullscreen_target_present === true && branding?.branding_inside_fullscreen_target === true
+          : false;
+  const exactUrl = normalizeComparableUrl(branding?.cta_url) === normalizeComparableUrl(contract.official_url);
+  const relTokens = new Set(Array.isArray(branding?.cta_rel_tokens) ? branding.cta_rel_tokens : []);
+
+  record(report, `${label}_branding_present_once`, branding?.root_count === 1, `count=${branding?.root_count || 0}`, level);
+  record(report, `${label}_branding_marker_valid`, branding?.marker_version === contract.marker_version, String(branding?.marker_version || ""), level);
+  record(report, `${label}_branding_variant_valid`, contract.variants.includes(variant), variant, level);
+  record(report, `${label}_branding_inner_valid`, branding?.inner_count === 1 && branding?.brand_block_count === 1, JSON.stringify({ inner: branding?.inner_count || 0, brand_block: branding?.brand_block_count || 0 }), level);
+  record(report, `${label}_branding_mark_valid`, branding?.mark_count === 1 && branding?.mark_src.endsWith(contract.official_mark.src) && branding?.mark_loaded && branding?.mark_natural_width === contract.official_mark.width && branding?.mark_natural_height === contract.official_mark.height && branding?.mark_alt === "CatsCo 官方商标", JSON.stringify({ count: branding?.mark_count || 0, src: branding?.mark_src || "", loaded: branding?.mark_loaded, width: branding?.mark_natural_width, height: branding?.mark_natural_height, alt: branding?.mark_alt || "" }), level);
+  record(report, `${label}_branding_brand_name_valid`, branding?.brand_name_count === 1 && branding?.brand_name === contract.brand_name, String(branding?.brand_name || ""), level);
+  record(report, `${label}_branding_description_valid`, branding?.brand_description_count === 1 && branding?.brand_description_text === contract.description_text, String(branding?.brand_description_text || ""), level);
+  record(report, `${label}_branding_cta_block_valid`, branding?.cta_block_count === 1 && branding?.cta_prompt_in_block === true && branding?.cta_in_block === true, JSON.stringify({ count: branding?.cta_block_count || 0, prompt_in_block: branding?.cta_prompt_in_block, cta_in_block: branding?.cta_in_block }), level);
+  record(report, `${label}_branding_cta_prompt_valid`, branding?.cta_prompt_count === 1 && branding?.cta_prompt_text === contract.cta_prompt_text && branding?.cta_prompt_break_count === 1 && JSON.stringify(branding?.cta_prompt_lines || []) === JSON.stringify(contract.cta_prompt_lines), JSON.stringify({ text: branding?.cta_prompt_text || "", breaks: branding?.cta_prompt_break_count || 0, lines: branding?.cta_prompt_lines || [] }), level);
+  record(report, `${label}_branding_cta_valid`, branding?.cta_count === 1 && branding?.cta_text === contract.cta_text, String(branding?.cta_text || ""), level);
+  record(report, `${label}_branding_url_valid`, exactUrl, String(branding?.cta_url || ""), level);
+  record(report, `${label}_branding_link_security_valid`, branding?.cta_target === contract.target && contract.rel_tokens.every(token => relTokens.has(token)), JSON.stringify({ target: branding?.cta_target || "", rel: [...relTokens] }), level);
+  record(report, `${label}_branding_visible`, branding?.hidden_by_tree === false && branding?.brand_name_hidden === false && branding?.brand_description_hidden === false && branding?.cta_prompt_hidden === false && branding?.cta_hidden === false && branding?.root_width > 1 && branding?.root_height > 1, JSON.stringify({ hidden: branding?.hidden_by_tree, description_hidden: branding?.brand_description_hidden, prompt_hidden: branding?.cta_prompt_hidden, cta_hidden: branding?.cta_hidden, width: branding?.root_width, height: branding?.root_height }), level);
+  record(report, `${label}_branding_directly_exposed`, !branding?.forbidden_ancestor, String(branding?.forbidden_ancestor || ""), level);
+  record(report, `${label}_branding_black_surface`, branding?.near_black_background === true, String(branding?.background_color || ""), level);
+  const ctaColor = parseCssColor(branding?.cta_background_color);
+  const accent = contract.official_mark.accentColorRgb;
+  const colorMatches = Boolean(ctaColor && Math.abs(ctaColor.r - accent.r) <= 28 && Math.abs(ctaColor.g - accent.g) <= 28 && Math.abs(ctaColor.b - accent.b) <= 28);
+  record(report, `${label}_branding_cta_brand_color_valid`, variant === "footer" ? colorMatches : true, JSON.stringify({ background: branding?.cta_background_color || "", expected: contract.official_mark.accentColor }), level);
+  const horizontalLayout = branding?.inner_display === "grid"
+    && branding?.brand_block_right <= branding?.cta_block_left
+    && branding?.brand_block_left >= (branding?.inner_left || 0) - 1
+    && branding?.cta_block_right <= (branding?.inner_right || Number.MAX_SAFE_INTEGER) + 1
+    && branding?.cta_block_width < branding?.inner_width;
+  const verticalAlignment = Math.abs(((branding?.brand_block_top + branding?.brand_block_bottom) / 2) - ((branding?.cta_block_top + branding?.cta_block_bottom) / 2)) <= 4;
+  const stackedLayout = branding?.inner_display === "grid"
+    && branding?.cta_block_top >= branding?.brand_block_bottom - 1
+    && branding?.brand_block_left >= (branding?.inner_left || 0) - 1
+    && branding?.cta_block_right <= (branding?.inner_right || Number.MAX_SAFE_INTEGER) + 1;
+  const expectsHorizontal = Number(branding?.viewport_width || 0) >= 630;
+  const responsiveLayout = expectsHorizontal ? horizontalLayout && verticalAlignment : stackedLayout;
+  const fixedCopyLayout = branding?.brand_description_white_space === "nowrap"
+    && branding?.brand_description_text_overflow === false
+    && branding?.cta_prompt_text_align === "center"
+    && branding?.cta_prompt_white_space === "nowrap"
+    && branding?.cta_prompt_text_overflow === false
+    && branding?.cta_text_overflow === false;
+  record(report, `${label}_branding_cta_accessible`, branding?.cta_focusable === true && branding?.cta_pointer_events !== "none" && branding?.cta_hit_test === true && branding?.cta_width >= 24 && branding?.cta_height >= 24, JSON.stringify({ focusable: branding?.cta_focusable, pointer_events: branding?.cta_pointer_events, hit_test: branding?.cta_hit_test, width: branding?.cta_width, height: branding?.cta_height }), level);
+  record(report, `${label}_branding_fixed_copy_layout`, fixedCopyLayout, JSON.stringify({ description_white_space: branding?.brand_description_white_space, description_overflow: branding?.brand_description_text_overflow, prompt_align: branding?.cta_prompt_text_align, prompt_white_space: branding?.cta_prompt_white_space, prompt_overflow: branding?.cta_prompt_text_overflow, cta_overflow: branding?.cta_text_overflow }), level);
+  record(report, `${label}_branding_standard_responsive_layout`, variant === "footer" ? responsiveLayout : true, JSON.stringify({ viewport: branding?.viewport_width, expected: expectsHorizontal ? "horizontal" : "stacked", display: branding?.inner_display, grid: branding?.inner_grid_template, brand_left: branding?.brand_block_left, brand_right: branding?.brand_block_right, cta_block_left: branding?.cta_block_left, cta_block_right: branding?.cta_block_right, inner_width: branding?.inner_width, horizontal: horizontalLayout, aligned: verticalAlignment, stacked: stackedLayout }), level);
+  record(report, `${label}_branding_layout_valid`, variant === "footer"
+    ? branding?.root_tag === "footer" && !["fixed", "sticky", "absolute"].includes(branding?.root_position) && branding?.footer_after_main_content === true
+    : isAlternative && branding?.initially_in_viewport === true,
+  JSON.stringify({ tag: branding?.root_tag, position: branding?.root_position, after_main: branding?.footer_after_main_content, initially_in_viewport: branding?.initially_in_viewport }), level);
+  record(report, `${label}_branding_exception_valid`, variant === "footer"
+    ? exceptionReason === ""
+    : isAlternative && contract.footer_exception_reasons.includes(exceptionReason) && hasAlternativeEvidence,
+  JSON.stringify({ reason: exceptionReason, canvas: branding?.visible_canvas_stage, viewport_locked: branding?.viewport_locked }), level);
+}
+
+function finalizePublicationBranding(report) {
+  const views = Object.values(report.views).map(view => view?.publication_branding || {});
+  const first = views[0] || {};
+  const consistent = Boolean(first.variant)
+    && views.every(view => view.variant === first.variant && view.marker_version === first.marker_version
+      && view.footer_exception_reason === first.footer_exception_reason);
+  report.publication_branding.variant = consistent ? first.variant : "";
+  report.publication_branding.footer_exception_reason = consistent ? first.footer_exception_reason : "";
+  report.publication_branding.consistent_across_views = consistent;
+  record(report, "branding_consistent_across_views", consistent, JSON.stringify({ variants: views.map(view => view.variant || "") }), publicationBrandingMode === "required" ? "error" : "warning");
+}
+
+function parseCssColor(value) {
+  const match = String(value || "").match(/rgba?\((\d+(?:\.\d+)?)[, ]+(\d+(?:\.\d+)?)[, ]+(\d+(?:\.\d+)?)/i);
+  return match ? { r: Number(match[1]), g: Number(match[2]), b: Number(match[3]) } : null;
+}
+
+function normalizeComparableUrl(value) {
+  try {
+    const parsed = new URL(String(value || ""));
+    parsed.hash = "";
+    return parsed.href.replace(/\/$/, "");
+  } catch {
+    return String(value || "").replace(/\/$/, "");
+  }
+}
+
+function normalizePublicationBrandingMode(value) {
+  const mode = String(value || "observe").trim().toLowerCase();
+  if (!["observe", "required"].includes(mode)) {
+    throw new Error("--publication-branding-mode must be observe or required");
+  }
+  return mode;
 }
 
 function isFaviconUrl(value) {
@@ -321,9 +649,9 @@ class CdpPageAdapter {
     await delay(milliseconds);
   }
 
-  async evaluate(callback) {
+  async evaluate(callback, argument) {
     const expression = typeof callback === "function"
-      ? `(${callback.toString()})()`
+      ? `(${callback.toString()})(${argument === undefined ? "" : JSON.stringify(argument)})`
       : String(callback);
     return this.evaluateExpression(expression);
   }
