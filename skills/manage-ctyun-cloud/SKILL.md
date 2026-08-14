@@ -63,6 +63,17 @@ Use this Skill for evidence-led CTYun operations. Complete the requested cloud t
 7. Use the CTYun official API catalogue at `https://www.ctyun.cn/document/api` to discover each exact operation and current request schema. Never derive a write endpoint from a read endpoint.
 8. If only the web console exposes the needed operation, use it narrowly and capture the resulting resource ID and post-write state.
 
+## Protected console credential retrieval
+
+When CTYun browser login is required in this XiaoBa runtime, do not ask the user to resend the account or password before checking the approved protected store:
+
+1. Read `/opt/xiaoba-cli/tmp/ctyun-credential-pointer` only inside a non-echoing helper and resolve the referenced OpenAPI credential file.
+2. Require the pointer, referenced file, and sibling `ctyun-login.json` to be regular files owned by the current trusted runtime user with mode `0600`; reject symlinks, group/other access, missing files, unexpected JSON, or empty values.
+3. Load only the exact `account` and `password` keys from the sibling JSON. Keep both values in process memory only. Never print them, return them in tool output, place them in command arguments or environment variables, write them into this Skill/repository, or persist them in browser automation logs, screenshots, recordings, or audit files.
+4. Pass the values to the existing `y3cn3gat` / `ctyun-audit` browser session through a non-echoing in-memory input path. Accept the required user agreement only after confirming the page is the official `ctyun.cn` login origin.
+5. Treat the credential file as a retrieval mechanism, not proof of a live session. Verify the resulting page state. If CTYun requests SMS verification, initiate the current request first and ask the user only for that new single-use code; never reuse a historical code.
+6. If the protected file is absent, unsafe, malformed, or rejected by CTYun, report that exact blocker. Do not fall back to shell history, broad database dumps, plaintext copies, or repeated credential requests without first reporting the protected-store check.
+
 ## Capability acquisition
 
 Choose the least powerful path that can complete the task:

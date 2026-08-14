@@ -14,6 +14,7 @@ import hmac
 import json
 import os
 import re
+import stat
 import subprocess
 import threading
 import time
@@ -28,6 +29,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_CONFIG = Path(os.environ.get("CTYUN_MONITOR_CONFIG", ROOT / "config.json"))
@@ -92,6 +94,10 @@ class RuntimeState:
     history: dict[str, deque[dict[str, Any]]] = field(default_factory=dict)
     previous_blocks: dict[str, tuple[float, int, int]] = field(default_factory=dict)
     api_catalogue: dict[str, tuple[float, bool]] = field(default_factory=dict)
+    xiaoba_runtime: dict[str, Any] = field(default_factory=dict)
+    xiaoba_runtime_by_instance: dict[str, dict[str, Any]] = field(default_factory=dict)
+    agent_history: deque[dict[str, Any]] = field(default_factory=deque)
+    previous_agent_cpu: tuple[float, int] | None = None
     last_cycle_at: str | None = None
     cycle_lock: threading.Lock = field(default_factory=threading.Lock)
     running: bool = True
@@ -113,6 +119,13 @@ def load_config(path: Path) -> dict[str, Any]:
     instances = raw.get("instances")
     if not isinstance(instances, list) or not instances:
         raise ValueError("instances must be a non-empty list")
+    snapshot_file = raw.get("cloudAssistantSnapshotFile")
+    if snapshot_file is not None:
+        if not isinstance(snapshot_file, str) or not snapshot_file.strip():
+            raise ValueError("cloudAssistantSnapshotFile must be a non-empty string")
+        if not Path(snapshot_file).expanduser().is_absolute():
+            raise ValueError("cloudAssistantSnapshotFile must be absolute")
+        raw["cloudAssistantSnapshotFile"] = str(Path(snapshot_file).expanduser())
     instance_ids: set[str] = set()
     for item in instances:
         parsed = InstanceConfig(**item)
@@ -186,6 +199,160 @@ def parse_guest_output(text: str) -> dict[str, Any]:
     if missing:
         raise ValueError("collector output missing fields: " + ", ".join(missing))
     return result
+
+
+def parse_systemd_show(text: str) -> dict[str, Any]:
+    values: dict[str, str] = {}
+    for line in text.splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            values[key] = value
+
+    def integer(name: str) -> int | None:
+        value = values.get(name, "")
+        return int(value) if value.isdigit() else None
+
+    return {
+        "active_state": values.get("ActiveState") or "unknown",
+        "sub_state": values.get("SubState") or "unknown",
+        "main_pid": integer("MainPID"),
+        "memory_current_bytes": integer("MemoryCurrent"),
+        "memory_peak_bytes": integer("MemoryPeak"),
+        "cpu_usage_nanoseconds": integer("CPUUsageNSec"),
+        "tasks_current": integer("TasksCurrent"),
+        "restarts": integer("NRestarts"),
+        "active_since": values.get("ActiveEnterTimestamp") or None,
+    }
+
+
+def parse_xiaoba_journal(text: str, window_seconds: int = 3600) -> dict[str, Any]:
+    started = completed = failed = retries = tools = 0
+    input_tokens = output_tokens = 0
+    latencies: list[int] = []
+    for line in text.splitlines():
+        if "调用AI推理" in line:
+            started += 1
+        latency = re.search(r"AI推理完成.*?耗时:\s*(\d+)ms", line)
+        if latency:
+            completed += 1
+            latencies.append(int(latency.group(1)))
+        tokens = re.search(r"AI返回 tokens:\s*(\d+)\+(\d+)=", line)
+        if tokens:
+            input_tokens += int(tokens.group(1))
+            output_tokens += int(tokens.group(2))
+        if "执行工具:" in line:
+            tools += 1
+        if re.search(r"\[ERROR\].*API\s*调用失败", line):
+            failed += 1
+        if re.search(r"\[WARN\].*API\s*调用失败.*重试", line):
+            retries += 1
+    sorted_latencies = sorted(latencies)
+    p95 = None
+    if sorted_latencies:
+        index = max(0, (95 * len(sorted_latencies) + 99) // 100 - 1)
+        p95 = sorted_latencies[index]
+    finished = completed + failed
+    return {
+        "windowSeconds": window_seconds,
+        "started": started,
+        "completed": completed,
+        "failed": failed,
+        "retries": retries,
+        "inFlightEstimate": max(0, started - completed - failed),
+        "successRatePercent": round(completed * 100 / finished, 2) if finished else None,
+        "averageLatencyMs": round(sum(latencies) / len(latencies)) if latencies else None,
+        "p95LatencyMs": p95,
+        "inputTokens": input_tokens,
+        "outputTokens": output_tokens,
+        "totalTokens": input_tokens + output_tokens,
+        "toolExecutions": tools,
+    }
+
+
+def collect_xiaoba_runtime(state: RuntimeState, observed: float, host_metrics: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    fields = [
+        "ActiveState", "SubState", "MainPID", "MemoryCurrent", "MemoryPeak",
+        "CPUUsageNSec", "TasksCurrent", "NRestarts", "ActiveEnterTimestamp",
+    ]
+    show = subprocess.run(
+        ["systemctl", "show", "xiaoba-dashboard.service", *[f"-p{name}" for name in fields]],
+        text=True, capture_output=True, timeout=4, check=False,
+    )
+    if show.returncode != 0:
+        raise RuntimeError("xiaoba_systemd_unavailable")
+    unit = parse_systemd_show(show.stdout)
+
+    journal = subprocess.run(
+        ["journalctl", "-u", "xiaoba-dashboard.service", "--since=-1 hour", "-n", "5000", "--no-pager", "--quiet", "-o", "cat"],
+        text=True, capture_output=True, timeout=12, check=False,
+    )
+    journal_text = journal.stdout if journal.returncode == 0 else ""
+    if len(journal_text.encode("utf-8", errors="replace")) > MAX_OUTPUT_BYTES:
+        journal_text = journal_text.encode("utf-8", errors="replace")[-MAX_OUTPUT_BYTES:].decode("utf-8", errors="replace")
+    calls = parse_xiaoba_journal(journal_text)
+
+    endpoint: dict[str, Any] = {"ok": False, "version": None}
+    try:
+        with urlopen("http://127.0.0.1:3800/api/status", timeout=2) as response:
+            payload = json.loads(response.read(MAX_OUTPUT_BYTES).decode("utf-8"))
+            endpoint = {"ok": bool(payload.get("ok")), "version": str(payload.get("version") or "") or None}
+    except Exception:
+        pass
+
+    cpu_ns = unit.get("cpu_usage_nanoseconds")
+    with state.lock:
+        previous = state.previous_agent_cpu
+        if cpu_ns is not None:
+            state.previous_agent_cpu = (observed, cpu_ns)
+    cpu_percent = None
+    if previous and cpu_ns is not None and observed > previous[0] and cpu_ns >= previous[1]:
+        cpu_percent = round((cpu_ns - previous[1]) / ((observed - previous[0]) * 1_000_000_000) * 100, 2)
+
+    memory_current = unit.get("memory_current_bytes")
+    memory_total = host_metrics.get("memory_total_bytes")
+    memory_share = round(memory_current * 100 / memory_total, 2) if memory_current is not None and memory_total else None
+    active = unit.get("active_state") == "active" and unit.get("sub_state") == "running" and endpoint["ok"]
+    reasons: list[str] = []
+    recommendation = "暂无优化必要"
+    health = "healthy" if active else "warning"
+    if not active:
+        recommendation = "先恢复服务可用性"
+        reasons.append("systemd 或本地状态接口未就绪")
+    if cpu_percent is not None and cpu_percent >= 75:
+        health = "warning"; recommendation = "建议分析高CPU路径"; reasons.append("Agent 单核CPU占用达到75%")
+    if memory_share is not None and memory_share >= 25:
+        health = "warning"; recommendation = "建议分析内存增长"; reasons.append("Agent 内存达到主机内存的25%")
+    if calls["failed"] >= 3:
+        health = "warning"; recommendation = "建议优先排查调用失败"; reasons.append("最近1小时出现多次最终调用失败")
+    if cpu_percent is None and active:
+        recommendation = "等待第二个采样点"
+        reasons.append("尚无CPU增量窗口")
+    if not reasons:
+        reasons.append("CPU、内存和调用失败均未触发阈值")
+
+    history_point = {"at": iso_utc(observed), "cpu": cpu_percent, "memoryBytes": memory_current}
+    with state.lock:
+        state.agent_history.append(history_point)
+        history = list(state.agent_history)
+
+    observed_at = iso_utc(observed)
+    agent = {
+        "name": "小八进程资源", "entityType": "process", "serviceUnit": "xiaoba-dashboard.service", "health": health,
+        "mainPid": unit.get("main_pid"), "cpuPercent": cpu_percent,
+        "cpuTimeSeconds": round(cpu_ns / 1_000_000_000, 2) if cpu_ns is not None else None,
+        "memoryCurrentBytes": memory_current, "memoryPeakBytes": unit.get("memory_peak_bytes"),
+        "memorySharePercent": memory_share, "tasksCurrent": unit.get("tasks_current"),
+        "restarts": unit.get("restarts"), "activeSince": unit.get("active_since"),
+        "recommendation": recommendation, "recommendationReasons": reasons,
+        "observedAt": observed_at, "history": history,
+    }
+    service = {
+        "name": "CatsCo XiaoBa", "entityType": "service", "status": "healthy" if active else "warning",
+        "source": "systemd+journald_aggregate", "version": endpoint.get("version"),
+        "endpointOk": endpoint["ok"], "observedAt": observed_at, "stale": False,
+        "calls": calls,
+    }
+    return service, agent
 
 
 def collect_guest(config: InstanceConfig, timeout_seconds: int = 15) -> dict[str, Any]:
@@ -394,6 +561,190 @@ def collect_official(state: RuntimeState, config: InstanceConfig) -> dict[str, A
         max_age=max(300, state.config["pollIntervalSeconds"] * 4),
     )
 
+def _safe_int(value: Any) -> int | None:
+    try:
+        return int(str(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _safe_float(value: Any) -> float | None:
+    try:
+        return float(str(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _snapshot_epoch(value: Any) -> float | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return dt.datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _load_cloud_assistant_entry(state: RuntimeState, instance_id: str) -> tuple[dict[str, Any], bool] | None:
+    value = str(state.config.get("cloudAssistantSnapshotFile") or "").strip()
+    if not value:
+        return None
+    path = Path(value)
+    try:
+        metadata = path.stat()
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid() or metadata.st_mode & 0o077:
+            return None
+        if metadata.st_size > MAX_OUTPUT_BYTES:
+            return None
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict) or payload.get("schemaVersion") != 1:
+            return None
+        entries = payload.get("instances")
+        if not isinstance(entries, list):
+            return None
+        entry = next((item for item in entries if isinstance(item, dict) and item.get("id") == instance_id), None)
+        if entry is None:
+            return None
+        generated = _snapshot_epoch(payload.get("generatedAt"))
+        max_age = max(900, state.config["pollIntervalSeconds"] * 10)
+        stale = generated is None or time.time() - generated > max_age
+        return entry, stale
+    except Exception:
+        return None
+
+
+def _unavailable_cloud_runtime(config: InstanceConfig, entry: dict[str, Any], stale: bool) -> dict[str, Any]:
+    observed_at = str(entry.get("observedAt") or iso_utc())
+    status = str(entry.get("collectionStatus") or "unknown").lower()
+    if status == "failed":
+        reason = "云助手只读命令执行超时"
+    elif stale:
+        reason = "云助手运行态快照已陈旧"
+    else:
+        reason = "云助手运行态暂不可用"
+    service = {
+        "name": "应用服务", "entityType": "service", "instanceId": config.id,
+        "instanceName": config.name, "status": "unknown", "source": "cloud_assistant",
+        "collectionStatus": status, "applicationUnit": None, "activeState": "unknown",
+        "subState": "unknown", "version": None, "endpointOk": None,
+        "observedAt": observed_at, "stale": stale,
+    }
+    agent = {
+        "name": "应用进程", "entityType": "process", "instanceId": config.id,
+        "instanceName": config.name, "health": "unknown", "source": "cloud_assistant",
+        "collectionStatus": status, "serviceUnit": None, "mainPid": None,
+        "cpuPercent": None, "memoryCurrentBytes": None, "memorySharePercent": None,
+        "restarts": None, "uptimeSeconds": None, "recommendation": reason,
+        "recommendationReasons": [reason], "observedAt": observed_at, "history": [],
+    }
+    return {"service": service, "agent": agent}
+
+
+def parse_cloud_assistant_runtime(
+    config: InstanceConfig, entry: dict[str, Any], host_metrics: dict[str, Any], stale: bool = False,
+) -> dict[str, Any]:
+    if str(entry.get("collectionStatus") or "").lower() != "success":
+        return _unavailable_cloud_runtime(config, entry, stale)
+    text = str(entry.get("output") or "")
+    if not text:
+        return _unavailable_cloud_runtime(config, entry, stale)
+    units: list[dict[str, Any]] = []
+    processes: dict[str, dict[str, Any]] = {}
+    candidates: list[dict[str, Any]] = []
+    health_code: int | None = None
+    for line in text.splitlines():
+        fields = line.split("\t")
+        if fields[0] == "APPUNIT" and len(fields) >= 3:
+            properties = {}
+            for field_value in fields[2:]:
+                if "=" in field_value:
+                    key, value = field_value.split("=", 1)
+                    properties[key] = value
+            units.append({"name": fields[1][:160], "properties": properties})
+        elif fields[0] == "APPPROC" and len(fields) >= 8:
+            processes[fields[1]] = {
+                "pid": _safe_int(fields[2]), "command": fields[3][:80],
+                "cpu": _safe_float(fields[4]), "memoryPercent": _safe_float(fields[5]),
+                "rssBytes": (_safe_int(fields[6]) or 0) * 1024,
+                "uptimeSeconds": _safe_int(fields[7]),
+            }
+        elif fields[0] == "CANDIDATE" and len(fields) >= 7:
+            candidates.append({
+                "pid": _safe_int(fields[1]), "command": fields[2][:80],
+                "cpu": _safe_float(fields[3]), "memoryPercent": _safe_float(fields[4]),
+                "rssBytes": (_safe_int(fields[5]) or 0) * 1024,
+                "uptimeSeconds": _safe_int(fields[6]),
+            })
+        elif fields[0] == "HEALTH" and len(fields) >= 3 and ":3800/" in fields[1]:
+            parsed = _safe_int(fields[2])
+            health_code = parsed if parsed and parsed < 1000 else None
+
+    def unit_rank(item: dict[str, Any]) -> tuple[int, str]:
+        name = str(item.get("name") or "").lower()
+        if name == "xiaoba-dashboard.service":
+            return 0, name
+        if "xiaoba" in name:
+            return 1, name
+        if name == "catsco-agent.service":
+            return 2, name
+        return 3, name
+
+    selected = min(units, key=unit_rank) if units else None
+    unit_name = str(selected.get("name")) if selected else None
+    properties = selected.get("properties", {}) if selected else {}
+    process = processes.get(unit_name or "") or (candidates[0] if candidates else {})
+    active_state = str(properties.get("ActiveState") or ("active" if process else "unknown"))
+    sub_state = str(properties.get("SubState") or ("running" if process else "unknown"))
+    main_pid = _safe_int(properties.get("MainPID")) or process.get("pid")
+    running = active_state == "active" and sub_state in {"running", "exited"} and (bool(main_pid) or sub_state == "exited")
+    memory_current = _safe_int(properties.get("MemoryCurrent")) or process.get("rssBytes")
+    memory_total = host_metrics.get("memory_total_bytes")
+    memory_share = round(memory_current * 100 / memory_total, 2) if memory_current and memory_total else None
+    endpoint_ok = None
+    if unit_name and "xiaoba" in unit_name.lower() and health_code is not None:
+        endpoint_ok = 200 <= health_code < 400
+    observed_at = str(entry.get("observedAt") or iso_utc())
+    service_name = unit_name.removesuffix(".service") if unit_name else (f"应用进程 {process.get('command')}" if process else "未发现 CatsCo/XiaoBa 服务")
+    service_status = "healthy" if running and not stale and endpoint_ok is not False else ("warning" if running or selected else "unknown")
+    process_health = "healthy" if running and main_pid and not stale else ("warning" if main_pid else "unknown")
+    if stale:
+        recommendation, reasons = "刷新云助手运行态快照", ["当前运行态快照已陈旧"]
+    elif process_health == "healthy":
+        recommendation, reasons = "运行正常", ["systemd 服务和主进程均在运行"]
+    elif selected:
+        recommendation, reasons = "检查应用服务状态", [f"{active_state}/{sub_state}"]
+    else:
+        recommendation, reasons = "确认该实例预期运行的应用", ["未发现 CatsCo/XiaoBa systemd 服务"]
+    service = {
+        "name": service_name, "entityType": "service", "instanceId": config.id,
+        "instanceName": config.name, "status": service_status, "source": "cloud_assistant+systemd",
+        "collectionStatus": "success", "applicationUnit": unit_name,
+        "activeState": active_state, "subState": sub_state, "version": None,
+        "endpointOk": endpoint_ok, "endpointStatusCode": health_code,
+        "observedAt": observed_at, "stale": stale,
+    }
+    agent = {
+        "name": process.get("command") or "应用进程", "entityType": "process",
+        "instanceId": config.id, "instanceName": config.name, "health": process_health,
+        "source": "cloud_assistant+systemd", "collectionStatus": "success",
+        "serviceUnit": unit_name, "mainPid": main_pid, "cpuPercent": process.get("cpu"),
+        "memoryCurrentBytes": memory_current, "memorySharePercent": memory_share,
+        "restarts": _safe_int(properties.get("NRestarts")),
+        "uptimeSeconds": process.get("uptimeSeconds"), "recommendation": recommendation,
+        "recommendationReasons": reasons, "observedAt": observed_at, "history": [],
+    }
+    return {"service": service, "agent": agent}
+
+
+def collect_cloud_assistant_runtime(
+    state: RuntimeState, config: InstanceConfig, host_metrics: dict[str, Any],
+) -> dict[str, Any]:
+    loaded = _load_cloud_assistant_entry(state, config.id)
+    if loaded is None:
+        return {}
+    entry, stale = loaded
+    return parse_cloud_assistant_runtime(config, entry, host_metrics, stale)
+
+
 def io_rates(state: RuntimeState, instance_id: str, observed: float, blocks: list[dict[str, Any]]) -> dict[str, float | None]:
     read_sectors = sum(item["read_sectors"] for item in blocks)
     write_sectors = sum(item["write_sectors"] for item in blocks)
@@ -456,6 +807,29 @@ def collect_instance(state: RuntimeState, item: dict[str, Any]) -> None:
             "filesystems": raw["filesystems"], "disk_io": rates,
         }
         health, alerts = classify(metrics, state.config.get("thresholds", {}))
+        runtime: dict[str, Any] = {}
+        if active_source == "official_api":
+            runtime = collect_cloud_assistant_runtime(state, config, metrics)
+        elif active_source == "guest_local":
+            try:
+                service, agent = collect_xiaoba_runtime(state, observed, metrics)
+                service.update({"instanceId": config.id, "instanceName": config.name})
+                agent.update({"instanceId": config.id, "instanceName": config.name})
+                runtime = {"service": service, "agent": agent}
+            except Exception:
+                runtime = {
+                    "service": {
+                        "name": "CatsCo XiaoBa", "entityType": "service", "instanceId": config.id,
+                        "instanceName": config.name, "status": "unknown", "source": "systemd+journald_aggregate",
+                        "version": None, "endpointOk": False, "observedAt": iso_utc(), "stale": True,
+                        "calls": parse_xiaoba_journal(""),
+                    },
+                    "agent": {
+                        "name": "小八进程资源", "entityType": "process", "instanceId": config.id,
+                        "instanceName": config.name, "health": "unknown", "recommendation": "运行数据暂不可用",
+                        "recommendationReasons": ["本地运行状态采集失败"], "observedAt": iso_utc(), "history": [],
+                    },
+                }
         snapshot = {
             **base, "source": active_source, "status": status, "apiStatus": api_status,
             "health": health, "alerts": alerts, "hostname": raw["hostname"],
@@ -474,6 +848,9 @@ def collect_instance(state: RuntimeState, item: dict[str, Any]) -> None:
             history = state.history.setdefault(config.id, deque(maxlen=state.config["historyPoints"]))
             history.append(point)
             state.instances[config.id] = snapshot
+            if runtime:
+                state.xiaoba_runtime = runtime
+                state.xiaoba_runtime_by_instance[config.id] = runtime
     except Exception as error:
         code = error.code if isinstance(error, OfficialApiError) else str(error)[:120]
         status = code if code in {"region_unsupported", "api_error", "no_recent_data"} else ("collector_unconfigured" if code == "collector_unconfigured" else "collector_error")
@@ -520,7 +897,13 @@ def public_snapshot(state: RuntimeState) -> dict[str, Any]:
                 "health": "unknown", "alerts": [], "stale": True, "metrics": None,
                 "observedAt": None, "collectedAt": None, "hostname": None, "error": None, "apiStatus": None,
             })
-            instances.append({**snapshot, "history": list(state.history.get(item["id"], []))})
+            runtime = state.xiaoba_runtime_by_instance.get(item["id"], {})
+            instances.append({
+                **snapshot,
+                "history": list(state.history.get(item["id"], [])),
+                "service": runtime.get("service"),
+                "agent": runtime.get("agent"),
+            })
         summary = {
             "total": len(instances),
             "healthy": sum(item["health"] == "healthy" and not item["stale"] for item in instances),
@@ -529,11 +912,13 @@ def public_snapshot(state: RuntimeState) -> dict[str, Any]:
             "errors": sum(item["status"] in {"collector_error", "collector_unconfigured", "region_unsupported", "api_error", "no_recent_data"} for item in instances),
         }
         return {
-            "schemaVersion": 1,
+            "schemaVersion": 5,
             "generatedAt": iso_utc(),
             "lastCycleAt": state.last_cycle_at,
             "pollIntervalSeconds": state.config["pollIntervalSeconds"],
             "summary": summary,
+            "service": state.xiaoba_runtime.get("service"),
+            "agent": state.xiaoba_runtime.get("agent"),
             "instances": instances,
         }
 
@@ -612,6 +997,7 @@ def main() -> int:
         raise SystemExit("V1 only permits loopback binding")
     config = load_config(args.config)
     state = RuntimeState(config=config)
+    state.agent_history = deque(maxlen=config["historyPoints"])
     DashboardHandler.state = state
     collector = threading.Thread(target=collector_loop, args=(state,), daemon=True)
     collector.start()

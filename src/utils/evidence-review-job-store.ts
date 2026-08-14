@@ -75,6 +75,79 @@ function isJob(value: unknown): value is EvidenceReviewJob {
   );
 }
 
+const TERMINAL_DISPOSITIONS = new Set<EvidenceReviewJob['disposition']>([
+  'completed',
+  'deferred',
+  'superseded',
+  'terminal_failed',
+]);
+
+function hasSucceededCommitResult(job: EvidenceReviewJob): boolean {
+  return Object.values(job.quanta).some(quantum => (
+    quantum.kind === 'commit'
+    && quantum.state === 'succeeded'
+    && quantum.result !== undefined
+  ));
+}
+
+/**
+ * Terminal review jobs never execute their graph again.  Keep their immutable
+ * basis/bundle/audit linkage and the succeeded commit result, but discard
+ * working copies that are duplicated both in top-level fields and in completed
+ * Quantum results.  Active jobs are deliberately untouched.
+ *
+ * The full commit result is retained because crash/re-entry reconstruction
+ * treats it as the authoritative terminal outcome.  The transition audit and
+ * branch transcripts remain durable in their own stores.
+ */
+export function compactTerminalEvidenceReviewJobs(
+  state: EvidenceReviewJobStoreState,
+): string[] {
+  const compactedJobIds: string[] = [];
+  for (const job of Object.values(state.jobs)) {
+    if (!TERMINAL_DISPOSITIONS.has(job.disposition)) continue;
+
+    // Completed/deferred/superseded jobs from before the commit-result
+    // recovery contract may not have an authoritative terminal result. Keep
+    // their working payloads so legacy re-entry and successor construction can
+    // still use the old fallback paths. terminal_failed jobs have no runnable
+    // recovery path and may be compacted without that result.
+    if (job.disposition !== 'terminal_failed' && !hasSucceededCommitResult(job)) {
+      continue;
+    }
+
+    let changed = false;
+    for (const field of [
+      'authorDossier',
+      'verifierDossier',
+      'differenceIndex',
+      'obligations',
+      'obligationDispositions',
+      'draft',
+      'verifierResult',
+      'previousDraft',
+      'round1VerifierIssues',
+    ] as const) {
+      if (job[field] !== undefined) {
+        delete job[field];
+        changed = true;
+      }
+    }
+
+    for (const quantum of Object.values(job.quanta)) {
+      // A completed commit's durable result is the recovery source of truth.
+      // All other terminal Quantum results are intermediate working data.
+      if (quantum.kind === 'commit' && quantum.state === 'succeeded') continue;
+      if (quantum.result !== undefined) {
+        delete quantum.result;
+        changed = true;
+      }
+    }
+    if (changed) compactedJobIds.push(job.jobId);
+  }
+  return compactedJobIds;
+}
+
 export function loadEvidenceReviewJobStore(filePath: string): EvidenceReviewJobStoreState {
   if (fs.existsSync(corruptionMarkerPath(filePath))) {
     return { ...emptyState(), stateCorrupt: true };
@@ -132,7 +205,7 @@ export function saveEvidenceReviewJobStore(
         schemaVersion: EVIDENCE_REVIEW_JOB_SCHEMA_VERSION,
         jobs: state.jobs,
         fairness: state.fairness,
-      }, null, 2),
+      }),
       { encoding: 'utf-8', mode: 0o600 },
     );
     fs.renameSync(tmpPath, filePath);
@@ -161,6 +234,53 @@ function storeLockPath(filePath: string): string {
 export interface EvidenceReviewStoreReconcileResult {
   repairedJobIds: string[];
   backupPath?: string;
+}
+
+export interface EvidenceReviewJobStoreCompactionResult {
+  compactedJobIds: string[];
+  backupPath?: string;
+  bytesBefore: number;
+  bytesAfter: number;
+}
+
+/**
+ * Run the terminal-payload compaction as an explicit, locked migration.
+ * The first changed run keeps an immutable source copy beside the store so an
+ * operator can inspect the exact pre-compaction contents.
+ */
+export function compactEvidenceReviewJobStore(
+  filePath: string,
+): EvidenceReviewJobStoreCompactionResult {
+  const backupPath = `${filePath}.before-terminal-payload-compaction-v1`;
+  return withProcessExclusiveLock(storeLockPath(filePath), () => {
+    const bytesBefore = fs.existsSync(filePath) ? fs.statSync(filePath).size : 0;
+    const state = loadEvidenceReviewJobStore(filePath);
+    if (state.stateCorrupt) {
+      throw new Error(`Cannot compact corrupted Evidence Review Job store: ${filePath}`);
+    }
+    const compactedJobIds = compactTerminalEvidenceReviewJobs(state);
+    if (compactedJobIds.length === 0) {
+      return { compactedJobIds, bytesBefore, bytesAfter: bytesBefore };
+    }
+    let preservedPath: string | undefined;
+    if (fs.existsSync(filePath) && !fs.existsSync(backupPath)) {
+      fs.copyFileSync(filePath, backupPath, fs.constants.COPYFILE_EXCL);
+      fs.chmodSync(backupPath, 0o600);
+      preservedPath = backupPath;
+    } else if (fs.existsSync(backupPath)) {
+      preservedPath = backupPath;
+    }
+    saveEvidenceReviewJobStore(filePath, state);
+    return {
+      compactedJobIds,
+      ...(preservedPath ? { backupPath: preservedPath } : {}),
+      bytesBefore,
+      bytesAfter: fs.existsSync(filePath) ? fs.statSync(filePath).size : 0,
+    };
+  }, {
+    retryAttempts: STORE_LOCK_RETRY_ATTEMPTS,
+    retryDelayMs: STORE_LOCK_RETRY_DELAY_MS,
+  });
 }
 
 /**
